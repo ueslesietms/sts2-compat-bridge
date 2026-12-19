@@ -3,7 +3,7 @@
 让装了**不同 mod** 的玩家能在《杀戮尖塔 2》里一起联机的兼容桥（Harmony 补丁 mod）。
 
 > 实测版本：游戏 v0.115.0（Linux / Windows 各一台、两边 mod 列表不同的双人联机已跑通）。
-> **两边都必须安装同一个版本的 `Sts2CompatBridge.dll`**（manifest 里带协议版本号，不一致会在日志报 `protocol version mismatch` 并忽略对方名单；旧版没有该字段，所以别混用旧版）。
+> **两边桥的协议版本必须一致**（`BridgeManifestMessage.CurrentProtocolVersion`，当前 v2）：协议号相同的话，不同构建 / 不同 commit 的 DLL 也能互相连接；协议号不同会在日志报 `protocol version mismatch` 并忽略对方名单。加协议字段之前的旧构建与当前协议不互通，请使用同一协议版本的 DLL。
 
 ## 安装
 
@@ -119,7 +119,7 @@ BridgeCode/
 - `[Sts2CompatBridge] manifest from peer <id>: N characters, M mods, K ext-save entries` — manifest 交换成功
 - `[Sts2CompatBridge] content filtering active (peers=N)` — 内容过滤已生效
 - `[Sts2CompatBridge] Disabled character CHARACTER.XXX` — 某角色因对方没装对应 mod 被禁用
-- `protocol version mismatch from peer ...` — 两边桥版本不一致，换同一份 DLL
+- `protocol version mismatch from peer ...` — 两边桥的协议版本不一致，换成同协议版本的 DLL（当前 v2）
 
 如果游戏提示「初始化失败 / mod 初始化异常」，日志里搜 `Exception thrown when calling mod initializer of type Sts2CompatBridge.MainFile`，前面一般是具体的 Harmony patch 异常信息。
 
