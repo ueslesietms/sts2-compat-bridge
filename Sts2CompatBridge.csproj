@@ -1,0 +1,62 @@
+<Project Sdk="Godot.NET.Sdk/4.5.1">
+    <PropertyGroup>
+        <TargetFramework>net9.0</TargetFramework>
+        <ImplicitUsings>true</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <LangVersion>latest</LangVersion>
+
+        <AppOutputBase>$(MSBuildProjectDirectory)/</AppOutputBase>
+        <PathMap>$(AppOutputBase)=./</PathMap>
+        <GodotDisabledSourceGenerators>GodotPluginsInitializer</GodotDisabledSourceGenerators>
+        <NoWarn>$(NoWarn);MSB3270;CS8618</NoWarn>
+    </PropertyGroup>
+
+    <!--
+        游戏根目录按以下顺序解析（不写死本机路径）：
+        1. 命令行 -p:Sts2Path=...
+        2. 环境变量 STS2_PATH
+        3. 各平台默认 Steam 安装路径
+        编译完默认会自动把 Sts2CompatBridge.dll 和 Sts2CompatBridge.json 拷到
+        <游戏目录>/mods/Sts2CompatBridge/ 下（-p:AutoInstallMod=false 可关闭）。
+    -->
+    <PropertyGroup>
+        <IsWin Condition="$([MSBuild]::IsOSPlatform('Windows'))">true</IsWin>
+        <IsOsx Condition="$([MSBuild]::IsOSPlatform('OSX'))">true</IsOsx>
+
+        <Sts2Path Condition="'$(Sts2Path)' == '' and '$(STS2_PATH)' != ''">$(STS2_PATH)</Sts2Path>
+        <Sts2Path Condition="'$(Sts2Path)' == '' and '$(IsWin)' == 'true'">C:/Program Files (x86)/Steam/steamapps/common/Slay the Spire 2</Sts2Path>
+        <Sts2Path Condition="'$(Sts2Path)' == '' and '$(IsOsx)' == 'true'">$(HOME)/Library/Application Support/Steam/steamapps/common/Slay the Spire 2</Sts2Path>
+        <Sts2Path Condition="'$(Sts2Path)' == ''">$(HOME)/.local/share/Steam/steamapps/common/Slay the Spire 2</Sts2Path>
+
+        <Sts2DataDir Condition="'$(Sts2DataDir)' == '' and '$(IsWin)' == 'true'">$(Sts2Path)/data_sts2_windows_x86_64</Sts2DataDir>
+        <Sts2DataDir Condition="'$(Sts2DataDir)' == '' and '$(IsOsx)' == 'true'">$(Sts2Path)/data_sts2_macos_x86_64</Sts2DataDir>
+        <Sts2DataDir Condition="'$(Sts2DataDir)' == ''">$(Sts2Path)/data_sts2_linuxbsd_x86_64</Sts2DataDir>
+
+        <!-- 编译完自动拷 mod 的目录，跟随解析出的 Sts2Path；不想自动拷可用 -p:AutoInstallMod=false -->
+        <AutoInstallMod Condition="'$(AutoInstallMod)' == ''">true</AutoInstallMod>
+        <ModsDir>$(Sts2Path)/mods/$(MSBuildProjectName)/</ModsDir>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Reference Include="0Harmony">
+            <HintPath>$(Sts2DataDir)/0Harmony.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="sts2">
+            <HintPath>$(Sts2DataDir)/sts2.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+    </ItemGroup>
+
+    <Target Name="CheckSts2Data" BeforeTargets="BeforeBuild">
+        <Error Text="sts2.dll not found at '$(Sts2DataDir)'. Pass -p:Sts2Path=&quot;your Slay the Spire 2 folder&quot; or set STS2_PATH." Condition="!Exists('$(Sts2DataDir)/sts2.dll')" />
+    </Target>
+
+    <Target Name="CopyToModsFolder" AfterTargets="PostBuildEvent" Condition="'$(AutoInstallMod)' == 'true'">
+        <MakeDir Directories="$(ModsDir)" />
+        <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModsDir)" />
+        <Copy SourceFiles="Sts2CompatBridge.json" DestinationFolder="$(ModsDir)" />
+        <Message Text="Installed mod to $(ModsDir)" Importance="high" />
+    </Target>
+</Project>
