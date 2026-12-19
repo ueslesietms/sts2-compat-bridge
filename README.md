@@ -3,7 +3,7 @@
 让装了**不同 mod** 的玩家能在《杀戮尖塔 2》里一起联机的兼容桥（Harmony 补丁 mod）。
 
 > 实测版本：游戏 v0.115.0（Linux / Windows 各一台、两边 mod 列表不同的双人联机已跑通）。
-> **两边都必须安装同一个版本的 `Sts2CompatBridge.dll`**（manifest 协议带版本字段，新旧版不互通）。
+> **两边都必须安装同一个版本的 `Sts2CompatBridge.dll`**（manifest 里带协议版本号，不一致会在日志报 `protocol version mismatch` 并忽略对方名单；旧版没有该字段，所以别混用旧版）。
 
 ## 安装
 
@@ -51,7 +51,7 @@ STS2_PATH="/path/to/Slay the Spire 2" dotnet build
    `ModelIdSerializationCache` 里 category / entry / property / epoch 的 netId 从「排序位置」改为「名字的 32 位内容哈希」，位宽强制 32 位，与装了哪些 mod 无关；未知 id 回退 `NONE`/`__unknown`。BaseLib 的 `SavedSpireField` 在 `Init` 之后才注入属性名，桥会按 hash 动态注册并同步。
 
 2. **握手放行与名单伪装**（`BridgeNetPatches`）
-   `PeerVersionInfo.LocalDefault` 清空 mod 名单、hash 置常量；`HandshakeManager.TryReadHandshakeMessage` 把 `VersionMismatch` / `ModMismatch` 放行。连接后双方通过自定义消息 `BridgeManifestMessage`（id 54）交换：角色列表、mod 名单、BaseLib 扩展存档条目列表。host 会转发各客户端的 manifest（支持 3 人以上）。
+   `PeerVersionInfo.LocalDefault` 清空 mod 名单、hash 置常量；`HandshakeManager.TryReadHandshakeMessage` 把 `VersionMismatch` / `ModMismatch` 放行。连接后双方通过自定义消息 `BridgeManifestMessage`（id 54）交换：协议版本号、角色列表、mod 名单、BaseLib 扩展存档条目列表；收到的协议版本号不一致会报 `protocol version mismatch` 并忽略该 peer 的名单。host 会转发各客户端的 manifest（支持 3 人以上）。
 
 3. **内容过滤（按全体共有 mod 交集）**（`ContentFilterPatches`、`ContentFilterListsPatches`、`ContentFilterGapPatches`）
    只要某个 mod 不是所有 peer 都有，它的内容就从本局里被过滤掉，保证两边池子/RNG 一致：
@@ -119,6 +119,7 @@ BridgeCode/
 - `[Sts2CompatBridge] manifest from peer <id>: N characters, M mods, K ext-save entries` — manifest 交换成功
 - `[Sts2CompatBridge] content filtering active (peers=N)` — 内容过滤已生效
 - `[Sts2CompatBridge] Disabled character CHARACTER.XXX` — 某角色因对方没装对应 mod 被禁用
+- `protocol version mismatch from peer ...` — 两边桥版本不一致，换同一份 DLL
 
 如果游戏提示「初始化失败 / mod 初始化异常」，日志里搜 `Exception thrown when calling mod initializer of type Sts2CompatBridge.MainFile`，前面一般是具体的 Harmony patch 异常信息。
 

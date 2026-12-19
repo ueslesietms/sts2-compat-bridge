@@ -52,10 +52,25 @@ internal static class BridgeNetHelpers
         return msg;
     }
 
+    private static readonly HashSet<ulong> _mismatchLogged = new();
+
     internal static void OnManifestMessage(BridgeManifestMessage msg, ulong senderId)
     {
         // The host relays other peers' manifests with its own envelope senderId, so trust the payload ownerId.
         ulong owner = msg.ownerId != 0 ? msg.ownerId : senderId;
+        if (msg.protocolVersion != BridgeManifestMessage.CurrentProtocolVersion)
+        {
+            bool first;
+            lock (KnownLock)
+            {
+                first = _mismatchLogged.Add(owner);
+            }
+            if (first)
+            {
+                Log.Error($"[{BridgeSession.ModId}] protocol version mismatch from peer {owner}: peer speaks v{msg.protocolVersion}, we expect v{BridgeManifestMessage.CurrentProtocolVersion}. Install the same Sts2CompatBridge version on BOTH sides; ignoring this peer's manifest.");
+            }
+            return;
+        }
         lock (KnownLock)
         {
             Known[owner] = msg;

@@ -12,6 +12,10 @@ namespace Sts2CompatBridge;
 /// </summary>
 public struct BridgeManifestMessage : INetMessage
 {
+    /// <summary>Bump whenever the wire layout of this message (or the content-filter protocol) changes.</summary>
+    public const int CurrentProtocolVersion = 2;
+
+    public int protocolVersion;       // written first so peers can detect mismatches
     public ulong ownerId;             // original owner peer id (host relays with its own sender id)
     public List<string> characterIds; // "category.entry"
     public List<string> modIds;       // loaded mod manifest ids (for hint text)
@@ -24,6 +28,7 @@ public struct BridgeManifestMessage : INetMessage
 
     public void Serialize(PacketWriter writer)
     {
+        writer.WriteInt(protocolVersion);
         writer.WriteULong(ownerId);
         int c = characterIds?.Count ?? 0;
         writer.WriteInt(c);
@@ -47,6 +52,7 @@ public struct BridgeManifestMessage : INetMessage
 
     public void Deserialize(PacketReader reader)
     {
+        protocolVersion = reader.ReadInt();
         ownerId = reader.ReadULong();
         int c = reader.ReadInt();
         characterIds = new List<string>(c);

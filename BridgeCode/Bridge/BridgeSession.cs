@@ -65,6 +65,7 @@ public static class BridgeSession
         }
         return new BridgeManifestMessage
         {
+            protocolVersion = BridgeManifestMessage.CurrentProtocolVersion,
             characterIds = LocalCharacterKeys().ToList(),
             modIds = LocalModIds(),
             extSaveEntries = ext
