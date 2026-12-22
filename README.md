@@ -77,6 +77,9 @@ STS2_PATH="/path/to/Slay the Spire 2" dotnet build
 
 7. **接口兼容**：桥的 manifest `affects_gameplay: false`，不注册任何模型；无 peer 时（单机）所有过滤直接透传，不影响原版行为。
 
+8. **强制尝试加入好友**（`ForceJoinPatches`）
+   「多人游戏 → 加入好友」列表除了 Steam 报的开放大厅好友，还会列出三类额外好友：① 正在玩 StS2 但没有可加入大厅的好友（私人/已关闭/进行中的大厅）；② 显示为离线的好友（其中可能有人用隐身模式在线并开着房间——Steam 对隐身好友会隐藏游戏/大厅信息，也没法查对方的游戏库/库存，只能列出来点击强制尝试）；③ 其余所有 Steam 好友（在线但没在玩 StS2 等），折叠在「＋ 展开所有好友（N）」一行里。离线好友和其余好友都默认折叠（分别有「＋ 展开离线好友（N）」和「＋ 展开所有好友（N）」一行，点一下展开、再点收起）。这类好友（离线/隐身的名字显示为灰色）的按钮右上角会挂一个黄色的「!」小标并带悬停说明；点下去会跳过 Steam 大厅直接 P2P 连到对方 Steam ID；主机端接受 Steam 好友的直连（不在大厅里也放行），已进局的玩家断线后也能靠它直接重连。无大厅的直连断开时不会因 `LeaveLobby` 空引用报错。
+
 ## 不保证 / 已知限制
 
 - 只过滤**内容模型**。如果对方装了直接改**本体逻辑/数值**的 Harmony 补丁 mod（比如改卡牌伤害、改奖励生成），桥管不到，可能出现状态分叉。
@@ -103,6 +106,7 @@ BridgeCode/
   Patches/ChecksumPatches.cs        联机时跳过 checksum 比对
   Patches/EnumWidthPatch.cs         枚举位宽强制 32 位
   Patches/NetworkSafetyPatches.cs   反序列化容错 + custom message 容错
+  Patches/ForceJoinPatches.cs       强制尝试加入好友：好友列表补全 + 直连 P2P + 主机放行
 ```
 
 ## 排错
@@ -119,6 +123,9 @@ BridgeCode/
 - `[Sts2CompatBridge] manifest from peer <id>: N characters, M mods, K ext-save entries` — manifest 交换成功
 - `[Sts2CompatBridge] content filtering active (peers=N)` — 内容过滤已生效
 - `[Sts2CompatBridge] Disabled character CHARACTER.XXX` — 某角色因对方没装对应 mod 被禁用
+- `[Sts2CompatBridge] force-join patches applied` — 强制加入好友补丁已应用
+- `[Sts2CompatBridge] force-join: showing friend <id> in the Join Friends list` — 列表补上了没有开放大厅的好友
+- `[Sts2CompatBridge] force-join: direct P2P connected to host <id>` — 跳过大厅直连成功
 - `protocol version mismatch from peer ...` — 两边桥的协议版本不一致，换成同协议版本的 DLL（当前 v2）
 
 如果游戏提示「初始化失败 / mod 初始化异常」，日志里搜 `Exception thrown when calling mod initializer of type Sts2CompatBridge.MainFile`，前面一般是具体的 Harmony patch 异常信息。
