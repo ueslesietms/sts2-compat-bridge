@@ -5,6 +5,13 @@
 // 2) 在握手成功/对端 ready 时注册并交换 BridgeManifestMessage（角色、mod、扩展存档条目等），
 //    由主机向其他客户端转发，使桥接层能自行比对并补齐差异；
 // 3) 在断线时清理对端记录，避免残留旧数据。
+// Bridge's own network patches (core handshake/manifest logic of the multiplayer compatibility bridge).
+// Problem solved: players may have different locally installed mods/game versions; the vanilla handshake
+// would reject the connection with VersionMismatch/ModMismatch due to idDatabaseHash or mod list mismatch. This file:
+// 1) Fakes local version info (fixed database hash, cleared mod lists) and forces handshake mismatch results to success;
+// 2) Registers and exchanges BridgeManifestMessage on handshake success/peer ready (characters, mods, ext-save entries, etc.),
+//    relayed by the host to other clients so the bridge layer can compare and fill differences itself;
+// 3) Cleans up peer records on disconnect to avoid stale data.
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -17,19 +24,24 @@ using MegaCrit.Sts2.Core.Multiplayer.Game;
 namespace Sts2CompatBridge.Patches;
 
 // bridge 网络逻辑的共享状态与辅助方法（manifest 缓存、协议处理注册、主机转发）。
+// Shared state and helper methods for bridge network logic (manifest cache, protocol handler registration, host relay).
 internal static class BridgeNetHelpers
 {
     // 已知对端 manifest：key 为对端 ownerId；读写必须持有 KnownLock。
+    // Known peer manifests: key is the peer's ownerId; reads/writes must hold KnownLock.
     internal static readonly Dictionary<ulong, BridgeManifestMessage> Known = new();
     internal static readonly object KnownLock = new();
     // 当前主机服务实例；仅主机侧非空，用于把客户端 manifest 广播给其他客户端。
+    // Current host service instance; non-null only on the host side, used to broadcast a client's manifest to other clients.
     internal static NetHostGameService? HostService;
 
     // 用弱表记录已注册过 manifest 处理器的服务实例，避免同一实例重复注册，也不阻止其被 GC。
+    // Weak table tracking service instances already registered with the manifest handler, avoiding duplicate registration on the same instance without preventing GC.
     private static readonly ConditionalWeakTable<object, object> Registered = new();
     private static readonly object RegisterLock = new();
 
     // LocalDefault 覆盖日志只打一次的原子标记。
+    // Atomic flag ensuring the LocalDefault override log is printed only once.
     private static int _loggedVersionOverride;
 
     internal static void LogVersionOverrideOnce()
@@ -41,6 +53,7 @@ internal static class BridgeNetHelpers
     }
 
     // 给指定网络服务注册 BridgeManifestMessage 处理器（幂等，按实例去重）。
+    // Register the BridgeManifestMessage handler on the given network service (idempotent, deduplicated per instance).
     internal static void EnsureHandlerRegistered(INetGameService service)
     {
         if (service == null)
@@ -60,6 +73,8 @@ internal static class BridgeNetHelpers
 
     // 构造本地 manifest，并用当前服务的 NetId 填充 ownerId（本地 BuildLocalManifest 拿不到连接层 id）；
     // service 为空时退化为 0。
+    // Build the local manifest and fill ownerId from the current service's NetId (the local BuildLocalManifest cannot access the connection-layer id);
+    // falls back to 0 when service is null.
     internal static BridgeManifestMessage BuildLocalManifest(INetGameService service)
     {
         BridgeManifestMessage msg = BridgeSession.BuildLocalManifest();
@@ -68,6 +83,7 @@ internal static class BridgeNetHelpers
     }
 
     // 记录已告警过协议版本不匹配的对端，防止重复刷错误日志。
+    // Tracks peers already warned about a protocol version mismatch to prevent repeated error log spam.
     private static readonly HashSet<ulong> _mismatchLogged = new();
 
     internal static void OnManifestMessage(BridgeManifestMessage msg, ulong senderId)
@@ -75,6 +91,7 @@ internal static class BridgeNetHelpers
         // The host relays other peers' manifests with its own envelope senderId, so trust the payload ownerId.
         ulong owner = msg.ownerId != 0 ? msg.ownerId : senderId;
         // 协议版本不一致时无法正确解析后续字段，忽略该对端并提示双端安装同一版本。
+        // When protocol versions differ, later fields cannot be parsed correctly; ignore the peer and tell both sides to install the same version.
         if (msg.protocolVersion != BridgeManifestMessage.CurrentProtocolVersion)
         {
             bool first;
@@ -100,6 +117,7 @@ internal static class BridgeNetHelpers
         {
             var host = HostService;
             // 仅主机转发，且排除主机自己的 manifest；IsConnected 防止已断线时发送报错。
+            // Relay only on the host and exclude the host's own manifest; IsConnected prevents send errors after disconnect.
             if (host != null && owner != host.NetId && host.IsConnected)
             {
                 host.SendMessage(msg);
@@ -112,6 +130,7 @@ internal static class BridgeNetHelpers
     }
 
     // 对端断线：从已知表移除并通知会话层清理其角色/存档映射。
+    // Peer disconnected: remove from the known table and notify the session layer to clean up its character/save mappings.
     internal static void RemovePeer(ulong peerId)
     {
         lock (KnownLock)
@@ -122,6 +141,7 @@ internal static class BridgeNetHelpers
     }
 
     // 整体断线/重连：清空所有对端状态并重置会话层。
+    // Full disconnect/reconnect: clear all peer state and reset the session layer.
     internal static void ClearAllPeers()
     {
         lock (KnownLock)
@@ -134,6 +154,8 @@ internal static class BridgeNetHelpers
 
 // PeerVersionInfo.LocalDefault 的 postfix：本端握手时对外通告的默认版本信息里，
 // 固定 idDatabaseHash 并清空 gameplayAffectingMods/otherMods，绕过原版版本与 mod 列表的一致性校验。
+// Postfix for PeerVersionInfo.LocalDefault: in the default version info advertised during handshake,
+// fix idDatabaseHash and clear gameplayAffectingMods/otherMods to bypass the vanilla version and mod-list consistency checks.
 [HarmonyPatch(typeof(PeerVersionInfo), nameof(PeerVersionInfo.LocalDefault))]
 public static class PeerVersionInfoLocalDefaultPatch
 {
@@ -150,6 +172,9 @@ public static class PeerVersionInfoLocalDefaultPatch
 // HandshakeManager.TryReadHandshakeMessage 的 postfix（__0 为对端 id）：
 // 原方法读完握手消息后若判定 VersionMismatch/ModMismatch，这里记录对端版本详情并强制改为 Success，
 // 让连接继续，之后靠 bridge manifest 自行交换信息。
+// Postfix for HandshakeManager.TryReadHandshakeMessage (__0 is the peer id):
+// after the original method reads the handshake message, if it reports VersionMismatch/ModMismatch, log the peer's version details and force it to Success,
+// letting the connection continue and leaving information exchange to the bridge manifest.
 [HarmonyPatch(typeof(HandshakeManager), "TryReadHandshakeMessage")]
 public static class HandshakeManagerTryReadPatch
 {
@@ -157,6 +182,7 @@ public static class HandshakeManagerTryReadPatch
     public static void Postfix(ulong __0, ref HandshakeResult __result)
     {
         // 仅处理版本/mod 不匹配；其他失败（如网络错误）保持原样。
+        // Only handle version/mod mismatch; leave other failures (e.g. network errors) untouched.
         if (__result.status != HandshakeStatus.VersionMismatch && __result.status != HandshakeStatus.ModMismatch)
         {
             return;
@@ -164,6 +190,7 @@ public static class HandshakeManagerTryReadPatch
 
         PeerVersionInfo? info = __result.remoteVersionInfo;
         // Nullable 取值前先判 HasValue，避免对端未附带版本信息时抛异常。
+        // Check HasValue before reading the nullable to avoid exceptions when the peer sent no version info.
         string version = info.HasValue ? (info.Value.version ?? "<null>") : "<null>";
         string branch = info.HasValue ? info.Value.branch.ToString() : "<null>";
         string hash = info.HasValue ? $"0x{info.Value.idDatabaseHash:X8}" : "<null>";
@@ -174,6 +201,7 @@ public static class HandshakeManagerTryReadPatch
 }
 
 // 主机握手成功后的 postfix：缓存主机服务引用并注册 manifest 处理器。
+// Postfix after host handshake success: cache the host service reference and register the manifest handler.
 [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.HandshakeSucceeded))]
 public static class NetHostHandshakeSucceededPatch
 {
@@ -188,6 +216,9 @@ public static class NetHostHandshakeSucceededPatch
 // NetHostGameService.SetPeerReadyForBroadcasting 的 postfix（__0 为刚就绪、可接收广播的对端 id）：
 // 做一次 manifest 同步——把本端 manifest 和新对端已知的其他对端 manifest 发给它，
 // 同时把它自己的 manifest 广播给所有对端（适用于 3 人及以上大厅）。
+// Postfix for NetHostGameService.SetPeerReadyForBroadcasting (__0 is the newly ready peer id that can receive broadcasts):
+// Perform a manifest sync: send the local manifest and other peers' manifests already known to the host to the new peer,
+// and also broadcast its own manifest to all peers (for 3+ player lobbies).
 [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.SetPeerReadyForBroadcasting))]
 public static class NetHostPeerReadyPatch
 {
@@ -199,15 +230,18 @@ public static class NetHostPeerReadyPatch
         try
         {
             // 单播本端 manifest 给刚 ready 的对端。
+            // Unicast the local manifest to the newly ready peer.
             __instance.SendMessage(BridgeNetHelpers.BuildLocalManifest(__instance), peerId);
 
             List<KeyValuePair<ulong, BridgeManifestMessage>> snapshot;
             lock (BridgeNetHelpers.KnownLock)
             {
                 // 持锁拷贝快照，避免遍历时 OnManifestMessage 并发修改 Known 导致集合异常。
+                // Copy a snapshot while holding the lock to avoid collection exceptions when OnManifestMessage concurrently modifies Known during iteration.
                 snapshot = new List<KeyValuePair<ulong, BridgeManifestMessage>>(BridgeNetHelpers.Known);
             }
             // 把其他已知对端的 manifest 也补发给新对端。
+            // Also send manifests of other known peers to the new peer.
             foreach (var kv in snapshot)
             {
                 if (kv.Key != peerId)
@@ -223,6 +257,7 @@ public static class NetHostPeerReadyPatch
                 hasPeer = BridgeNetHelpers.Known.TryGetValue(peerId, out peerManifest);
             }
             // 若该对端的 manifest 已到达主机，则广播给其他已就绪对端，让所有人互相认识。
+            // If this peer's manifest has already arrived at the host, broadcast it to other ready peers so everyone knows each other.
             if (hasPeer)
             {
                 __instance.SendMessage(peerManifest);
@@ -236,6 +271,7 @@ public static class NetHostPeerReadyPatch
 }
 
 // 主机收到对端断线通知后的 postfix（__0 为对端 id）：移除该对端 manifest 并通知会话层。
+// Postfix after the host receives a peer disconnect notice (__0 is the peer id): remove that peer's manifest and notify the session layer.
 [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.OnPeerDisconnected))]
 public static class NetHostPeerDisconnectedPatch
 {
@@ -247,6 +283,7 @@ public static class NetHostPeerDisconnectedPatch
 }
 
 // 主机关闭连接后的 postfix：清空所有对端状态。
+// Postfix after the host closes the connection: clear all peer state.
 [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.OnDisconnected))]
 public static class NetHostDisconnectedPatch
 {
@@ -258,6 +295,7 @@ public static class NetHostDisconnectedPatch
 }
 
 // 客户端握手成功后的 postfix：注册 manifest 处理器，并主动向主机发送本端 manifest。
+// Postfix after client handshake success: register the manifest handler and proactively send the local manifest to the host.
 [HarmonyPatch(typeof(NetClientGameService), nameof(NetClientGameService.HandshakeSucceeded))]
 public static class NetClientHandshakeSucceededPatch
 {
@@ -277,6 +315,7 @@ public static class NetClientHandshakeSucceededPatch
 }
 
 // 客户端与主机断开后的 postfix：清空所有对端状态。
+// Postfix after the client disconnects from the host: clear all peer state.
 [HarmonyPatch(typeof(NetClientGameService), nameof(NetClientGameService.OnDisconnectedFromHost))]
 public static class NetClientDisconnectedFromHostPatch
 {

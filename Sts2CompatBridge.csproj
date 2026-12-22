@@ -19,6 +19,13 @@
         3. 各平台默认 Steam 安装路径
         编译完默认会自动把 Sts2CompatBridge.dll 和 Sts2CompatBridge.json 拷到
         <游戏目录>/mods/Sts2CompatBridge/ 下（-p:AutoInstallMod=false 可关闭）。
+
+        The game root is resolved in this order (no machine-specific paths hardcoded):
+        1. Command line: -p:Sts2Path=...
+        2. Environment variable: STS2_PATH
+        3. Default Steam install path for each platform
+        After a build, Sts2CompatBridge.dll and Sts2CompatBridge.json are automatically copied to
+        <game dir>/mods/Sts2CompatBridge/ (disable with -p:AutoInstallMod=false).
     -->
     <PropertyGroup>
         <IsWin Condition="$([MSBuild]::IsOSPlatform('Windows'))">true</IsWin>
@@ -34,6 +41,7 @@
         <Sts2DataDir Condition="'$(Sts2DataDir)' == ''">$(Sts2Path)/data_sts2_linuxbsd_x86_64</Sts2DataDir>
 
         <!-- 编译完自动拷 mod 的目录，跟随解析出的 Sts2Path；不想自动拷可用 -p:AutoInstallMod=false -->
+        <!-- Folder where the built mod is auto-copied, derived from the resolved Sts2Path; disable with -p:AutoInstallMod=false -->
         <AutoInstallMod Condition="'$(AutoInstallMod)' == ''">true</AutoInstallMod>
         <ModsDir>$(Sts2Path)/mods/$(MSBuildProjectName)/</ModsDir>
     </PropertyGroup>

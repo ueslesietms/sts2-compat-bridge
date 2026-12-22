@@ -1,5 +1,7 @@
 # STS2 Compat Bridge
 
+简体中文 | [English](README.en.md)
+
 让装了**不同 mod** 的玩家能在《杀戮尖塔 2》里一起联机的兼容桥（Harmony 补丁 mod）。
 
 > 实测版本：游戏 v0.115.0（Linux / Windows 各一台、两边 mod 列表不同的双人联机已跑通）。

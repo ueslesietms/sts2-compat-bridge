@@ -25,10 +25,18 @@ namespace Sts2CompatBridge.Patches;
 /// BridgeSession.ExtSaveEntriesProvider 广播出去，拿到跨端交集后由 ExtSaveEntriesApplier
 /// 调用 ApplyAllowed，把各处理器的 RegisteredSaves 裁剪到只保留交集内的条目。原始注册项
 /// 保存在快照里，对端集合变化时可以恢复，不会永久丢失条目。
+/// EN: responsible for cross-peer intersection reconciliation of BaseLib extended-save entries, using reflection only (BaseLib is an optional dependency).
+/// BaseLib's ExtendedSaveHandlers<TData, TSerializable> writes/reads save entries one by one in the registration order of the static list RegisteredSaves;
+/// when the two sides' mod sets differ, entry counts and order mismatch and the save packet gets misaligned.
+/// Approach: this side broadcasts each extended-save entry id set (key composed of handler type name + entry Id) through
+/// BridgeSession.ExtSaveEntriesProvider; after obtaining the cross-peer intersection, ExtSaveEntriesApplier
+/// calls ApplyAllowed to prune each handler's RegisteredSaves down to entries within the intersection. Original registrations
+/// are kept in snapshots, so they can be restored when the peer set changes, without permanently losing entries.
 /// </summary>
 public static class ExtendedSaveReconciler
 {
     // BaseLib 程序集与扩展存档处理器泛型类型的名字（均为运行时反射用）。
+    // Names of the BaseLib assembly and the extended-save handler generic type (both used for runtime reflection).
     private const string BaseLibAssemblyName = "BaseLib";
     private const string HandlerTypeName = "ExtendedSaveHandlers`2";
     private const string HandlerFullName = "BaseLib.Patches.Saves.ExtendedSaveHandlers`2";
@@ -36,6 +44,9 @@ public static class ExtendedSaveReconciler
     // BaseLib 支持的所有扩展存档处理器泛型实例（数据模型类型, 其可序列化类型）。
     // 每个二元组对应一个 ExtendedSaveHandlers<Data, Serializable> 闭合类型；
     // 协调 key 用 Data.Name 区分不同处理器，条目 id 在同处理器内唯一。
+    // All extended-save handler generic instantiations supported by BaseLib (data model type, its serializable type).
+    // Each pair corresponds to a closed ExtendedSaveHandlers<Data, Serializable> type;
+    // the reconciliation key uses Data.Name to distinguish handlers, and entry ids are unique within a handler.
     private static readonly (Type Data, Type Serializable)[] Pairs =
     {
         (typeof(CardModel), typeof(SerializableCard)),
@@ -48,12 +59,16 @@ public static class ExtendedSaveReconciler
     };
 
     // 串行化 CollectEntries / ApplyAllowed / 快照初始化的锁；_initialized 防止重复注册回调。
+    // Lock serializing CollectEntries / ApplyAllowed / snapshot initialization; _initialized prevents duplicate callback registration.
     private static readonly object _lock = new();
     private static bool _initialized;
 
     // 单个扩展存档处理器的缓存状态：key（Data 类型名）、RegisteredSaves 静态属性句柄，
     // 以及首次观察到的注册项快照和对应的组合 key 列表（SnapshotKeys 与 Snapshot 下标一一对应）。
     // 快照只初始化一次，作为过滤和恢复的"原始全集"。
+    // Cached state of a single extended-save handler: key (Data type name), RegisteredSaves static property handle,
+    // plus the snapshot of registrations first observed and the matching composed key list (SnapshotKeys corresponds one-to-one by index with Snapshot).
+    // The snapshot is initialized only once and serves as the "original full set" for filtering and restoration.
     private sealed class HandlerState
     {
         public required string Key;
@@ -63,12 +78,16 @@ public static class ExtendedSaveReconciler
     }
 
     // _handlers 缓存反射解析出的处理器状态；_snapshots 记录各处理器对外发布的原始 key 列表。
+    // _handlers caches handler states resolved via reflection; _snapshots records the original key lists published by each handler.
     private static Dictionary<string, HandlerState>? _handlers;
     private static Dictionary<string, List<string>>? _snapshots;
 
     // 初始化入口：把收集/应用回调注册到 BridgeSession（幂等，加锁+标志位保护）。
     // 之后联机握手/对端变化时，BridgeSession 会调 CollectEntries 拿本端条目集，
     // 再把交集交给 ApplyAllowed 裁剪 RegisteredSaves。
+    // Initialization entry point: register the collect/apply callbacks with BridgeSession (idempotent, protected by lock + flag).
+    // Afterwards, on handshake/peer changes, BridgeSession calls CollectEntries to get this side's entry set,
+    // then passes the intersection to ApplyAllowed to prune RegisteredSaves.
     public static void EnsureInitialized()
     {
         lock (_lock)
@@ -85,6 +104,7 @@ public static class ExtendedSaveReconciler
     }
 
     // 收集本端所有扩展存档处理器的条目 key（Union），加锁后委托给 CollectEntriesLocked。
+    // Collect all extended-save handler entry keys on this side (union), delegating to CollectEntriesLocked under lock.
     public static List<string> CollectEntries()
     {
         lock (_lock)
@@ -96,6 +116,9 @@ public static class ExtendedSaveReconciler
     // 遍历所有已解析处理器，取其快照 key 列表并合并。
     // 排序用 Ordinal 保证输出顺序稳定（跨端比较/哈希时不会因枚举顺序不同而抖动）。
     // 任何异常只记 Warn 并返回已收集到的部分，避免阻断握手机制。
+    // Iterate over all resolved handlers, take their snapshot key lists and merge them.
+    // Sort with Ordinal to keep output order stable (cross-peer comparison/hashing won't vary with enumeration order).
+    // Any exception only logs Warn and returns the part collected so far, avoiding blocking the handshake mechanism.
     private static List<string> CollectEntriesLocked()
     {
         var keys = new List<string>();
@@ -114,6 +137,7 @@ public static class ExtendedSaveReconciler
                     continue;
                 }
                 // 先确保快照已建立；首次调用时 live 还是完整注册列表，正好拍下全集。
+                // First ensure the snapshot exists; on the first call live is still the full registration list, capturing the complete set.
                 EnsureSnapshotLocked(state, live);
                 var snapshot = state.Snapshot;
                 var snapshotKeys = state.SnapshotKeys;
@@ -136,6 +160,10 @@ public static class ExtendedSaveReconciler
     // allowed 为 null 时按空集处理（全部剪掉，保持两端严格一致）；
     // 重建前先做 SameMembership 判断，成员没变就不动 live 列表，避免无谓改写。
     // 单个处理器重建失败只记日志跳过，不影响其他处理器。
+    // Prune every handler's RegisteredSaves according to the cross-peer allowed key set.
+    // When allowed is null, treat it as an empty set (prune everything, keeping both sides strictly consistent);
+    // before rebuilding, check SameMembership; if membership is unchanged, leave the live list alone to avoid needless rewrites.
+    // If rebuilding one handler fails, just log and skip it, without affecting other handlers.
     public static void ApplyAllowed(HashSet<string> allowed)
     {
         if (allowed == null)
@@ -168,6 +196,8 @@ public static class ExtendedSaveReconciler
 
                     // 从快照（而非 live）按原顺序挑出允许项，这样之前被剪掉、现在交集里又出现的项能恢复。
                     // 循环同时受两个列表长度约束，防止快照下标越界。
+                    // Pick allowed items from the snapshot (not live) in original order, so items previously pruned that reappear in the intersection can be restored.
+                    // The loop is bounded by both list lengths to prevent snapshot index out-of-range.
                     var desired = new List<object>(snapshot.Count);
                     var prunedIds = new List<string>();
                     for (int i = 0; i < snapshot.Count && i < snapshotKeys.Count; i++)
@@ -185,12 +215,14 @@ public static class ExtendedSaveReconciler
                     }
 
                     // 顺序和引用都一致则无需改动（BaseLib 按列表顺序读写条目，顺序必须稳定）。
+                    // No change needed if both order and references match (BaseLib reads/writes entries in list order, so order must stay stable).
                     if (SameMembership(live, desired))
                     {
                         continue;
                     }
 
                     // 原地重建 BaseLib 的静态列表，替换内容但不换 IList 实例。
+                    // Rebuild BaseLib's static list in place, replacing contents without swapping the IList instance.
                     try
                     {
                         live.Clear();
@@ -216,6 +248,7 @@ public static class ExtendedSaveReconciler
     }
 
     // 按顺序逐项引用比较，判断 live 列表是否已经是 desired 的状态。
+    // Compare item by item in order by reference to check whether the live list already matches desired.
     private static bool SameMembership(IList live, List<object> desired)
     {
         if (live.Count != desired.Count)
@@ -235,6 +268,9 @@ public static class ExtendedSaveReconciler
     // 首次观察到某处理器时对其 RegisteredSaves 拍快照（只拍一次，之后不再更新）。
     // 跳过 null 项和取不到字符串 Id 的项——没有 Id 就无法生成跨端 key、也无法协调，
     // 不放进快照也就不参与后续过滤/恢复。按 live 原始顺序记录对象与组合 key。
+    // Snapshot a handler's RegisteredSaves the first time it is observed (only once, not updated afterward).
+    // Skip null items and items whose string Id cannot be obtained — without an Id no cross-peer key can be generated and reconciliation is impossible,
+    // so leaving them out of the snapshot excludes them from later filtering/restoration. Objects and composed keys are recorded in live's original order.
     private static void EnsureSnapshotLocked(HandlerState state, IList live)
     {
         _snapshots ??= new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -244,6 +280,8 @@ public static class ExtendedSaveReconciler
         }
         // live 为空时也记录空快照并返回：注意此时 state.Snapshot 仍为 null，
         // 下次调用还会再尝试（因为 mod 可能在稍后才注册条目）。
+        // When live is empty, record an empty snapshot and return: note state.Snapshot remains null here,
+        // so the next call will still retry (a mod may register entries later).
         if (live.Count == 0)
         {
             _snapshots[state.Key] = new List<string>();
@@ -274,6 +312,10 @@ public static class ExtendedSaveReconciler
     // 取 public static 属性 RegisteredSaves 的 PropertyInfo，构造 HandlerState 字典并缓存。
     // BaseLib 不存在或处理器类型找不到时返回 null（调用方据此直接返回，不报错）。
     // 某个二元组解析失败只记 Warn 跳过，其余处理器照常工作。
+    // Reflectively resolve BaseLib's ExtendedSaveHandlers`2 generic definition, then close each pair from Pairs,
+    // get the PropertyInfo of the public static property RegisteredSaves, and build/cache the HandlerState dictionary.
+    // Returns null when BaseLib is absent or the handler type cannot be found (callers return immediately without error).
+    // If resolving one pair fails, just log Warn and skip it; other handlers continue working.
     private static Dictionary<string, HandlerState>? ResolveHandlersLocked()
     {
         if (_handlers != null)
@@ -300,6 +342,7 @@ public static class ExtendedSaveReconciler
             try
             {
                 // 防御性检查：必须仍是开放泛型定义，且序列化类型是引用类型（泛型约束通常要求 class）。
+                // Defensive check: must still be an open generic definition, and the serializable type must be a reference type (generic constraints usually require class).
                 if (!handlerDef.IsGenericTypeDefinition)
                 {
                     continue;
@@ -333,6 +376,8 @@ public static class ExtendedSaveReconciler
 
     // 在 AppDomain 已加载程序集里按简单名查找 BaseLib；动态程序集/反射加载异常都跳过。
     // 返回 null 表示 BaseLib 未安装或未加载，调用方按"功能不可用"处理。
+    // Search BaseLib by simple name among assemblies loaded in the AppDomain; skip dynamic assemblies/reflection load errors.
+    // Returning null means BaseLib is not installed or not loaded; callers treat it as "feature unavailable".
     private static Assembly? FindBaseLibAssembly()
     {
         Assembly[] assemblies;
@@ -372,6 +417,9 @@ public static class ExtendedSaveReconciler
     // 先按完整类型名 BaseLib.Patches.Saves.ExtendedSaveHandlers`2 直接取；
     // 取不到再扫描程序集全部类型按简单名匹配，兼顾 BaseLib 命名空间变化。
     // GetTypes 遇到部分类型加载失败会抛 ReflectionTypeLoadException，此时从 ex.Types 里继续找。
+    // First fetch directly by full type name BaseLib.Patches.Saves.ExtendedSaveHandlers`2;
+    // if unavailable, scan all assembly types by simple name, covering BaseLib namespace changes.
+    // GetTypes throws ReflectionTypeLoadException when some types fail to load; in that case continue searching ex.Types.
     private static Type? FindHandlerType(Assembly baseLibAsm)
     {
         try
@@ -418,6 +466,8 @@ public static class ExtendedSaveReconciler
 
     // 反射读处理器静态属性 RegisteredSaves 的当前值，要求实现 IList 才能原地增删；
     // 读取失败或类型不符返回 null，调用方跳过该处理器。
+    // Reflectively read the handler's static property RegisteredSaves; it must implement IList for in-place add/remove;
+    // return null on read failure or type mismatch; callers skip that handler.
     private static IList? GetLiveList(HandlerState state)
     {
         try
@@ -433,6 +483,8 @@ public static class ExtendedSaveReconciler
 
     // 反射取注册条目对象的 public 实例属性 Id（字符串）。取不到或异常返回 null，
     // 快照阶段会跳过这类无法协调的条目。
+    // Reflectively get the registration item's public instance property Id (string). Return null if unavailable or on error;
+    // the snapshot phase skips such unreconcilable items.
     private static string? GetId(object? item)
     {
         if (item == null)
@@ -456,5 +508,7 @@ public static class ExtendedSaveReconciler
 
     // 组合 key 格式 "处理器Key|条目Id"：不同处理器可能有同名 Id，必须带处理器前缀防冲突；
     // 统一字符串便于在 BridgeSession 中做集合交集与网络传输。
+    // Composed key format "handlerKey|entryId": different handlers may have same-named Ids, so a handler prefix is required to prevent collisions;
+    // a uniform string makes set intersection and network transfer easy in BridgeSession.
     private static string ComposeKey(string handlerKey, string id) => handlerKey + "|" + id;
 }
