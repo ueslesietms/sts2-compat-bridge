@@ -20,6 +20,9 @@ using GameSteamClient = MegaCrit.Sts2.Core.Multiplayer.Transport.Steam.SteamClie
 
 namespace Sts2CompatBridge.Patches;
 
+// 本模块解决「强制加入联机」问题：原版联机需要 Steam 大厅可加入，好友大厅不可见/私密/隐藏时无法点进去。
+// 这里通过 Harmony 补丁在好友列表里补出这些好友，并在点击时绕过 Steam 大厅直接发起 P2P 直连；
+// 主机侧放宽大厅校验接受好友直连，客户端侧兜底没有大厅 ID 时的退出清理逻辑。
 /// <summary>
 /// "Force attempt" joining a friend's multiplayer game.
 ///  - The in-game Join Friends screen also lists Steam friends currently playing STS2 even when Steam does not
@@ -29,23 +32,32 @@ namespace Sts2CompatBridge.Patches;
 /// </summary>
 internal static class ForceJoinPatches
 {
+    // 《杀戮尖塔2》的 Steam AppId，用于判断好友是否正在玩本游戏。
     private const ulong Sts2AppId = 2868840uL;
+    // 两个哨兵 ID：塞进好友列表充当「展开/收起」这类的伪好友条目（真实 SteamID 不会到这个范围）。
     public const ulong OfflineToggleSentinel = 0xFFFFFFFFFFFFFFF0UL;
     public const ulong AllToggleSentinel = 0xFFFFFFFFFFFFFFF1UL;
+    // 折叠区展开状态：默认折叠，避免把大量离线/其他好友塞进列表。
     private static bool _showOfflineFriends;
     private static bool _showAllFriends;
     private static int _offlineFriendCount;
     private static int _allFriendCount;
+    // 反射缓存：刷新好友列表需要调用界面私有方法，动态查找一次后复用。
     private static readonly MethodInfo? MRefreshButtonClicked = AccessTools.Method(typeof(NJoinFriendScreen), "RefreshButtonClicked");
 
+    // 统一锁：保护下面这些静态集合（UI 渲染线程与回调线程都可能访问）。
     private static readonly object LogLock = new();
+    // 去重日志：同一 key 只打印一次，避免列表反复刷新刷爆日志。
     private static readonly HashSet<string> LoggedOnce = new(StringComparer.Ordinal);
 
     // Friends added to the Join Friends list only because they are playing STS2 without an open lobby.
+    // 记录被本补丁额外塞进列表的好友，点击按钮时据此加 "!" 提示徽标与说明。
     private static readonly HashSet<ulong> ForceListedFriends = new();
     private static readonly HashSet<ulong> OfflineListedFriends = new();
     private static readonly HashSet<ulong> OtherListedFriends = new();
 
+    // 反射缓存 GameSteamClient 的私有字段/方法：原版没有「无大厅直连」入口，只能手动模拟其内部连接状态机。
+    // 反射目标缺失时字段为 null，后续代码统一做空检查退化为原版行为。
     private static readonly FieldInfo? FLobbyId = AccessTools.Field(typeof(GameSteamClient), "_lobbyId");
     private static readonly FieldInfo? FHostNetId = AccessTools.Field(typeof(GameSteamClient), "_hostNetId");
     private static readonly FieldInfo? FConn = AccessTools.Field(typeof(GameSteamClient), "_conn");
@@ -56,8 +68,10 @@ internal static class ForceJoinPatches
     private static readonly MethodInfo? MOnNetStatusChanged = AccessTools.Method(typeof(GameSteamClient), "OnNetStatusChanged");
     private static readonly MethodInfo? MCancelConnection = AccessTools.Method(typeof(GameSteamClient), "CancelConnection");
     private static readonly MethodInfo? MCleanupConnection = AccessTools.Method(typeof(GameSteamClient), "CleanupConnection");
+    // ConnectionResult 是 GameSteamClient 的私有嵌套类型，用反射取出供 TaskCompletionSource 泛型实例化。
     private static readonly Type? ConnectionResultType = typeof(GameSteamClient).GetNestedType("ConnectionResult", BindingFlags.NonPublic);
 
+    // 注册全部补丁入口；逐个 TryPatch 是为了某个方法在新版游戏里改名/消失时不影响其余补丁。
     public static void Apply(Harmony harmony)
     {
         TryPatch(harmony, "friend list", typeof(SteamPlatformUtilStrategy), nameof(SteamPlatformUtilStrategy.GetFriendsWithOpenLobbies), postfix: nameof(FriendsListPostfix));
@@ -71,6 +85,7 @@ internal static class ForceJoinPatches
         Log.Info($"[{BridgeSession.ModId}] force-join patches applied");
     }
 
+    // 统一的安全打补丁封装：目标不存在或打补丁抛异常时只记警告继续，不让整个 mod 加载失败。
     private static void TryPatch(Harmony harmony, string label, Type type, string methodName, string? prefix = null, string? postfix = null)
     {
         try
@@ -91,6 +106,7 @@ internal static class ForceJoinPatches
         }
     }
 
+    // 按 key 去重的日志输出（线程安全）。
     private static void LogOnce(string key, string message)
     {
         lock (LogLock)
@@ -104,23 +120,31 @@ internal static class ForceJoinPatches
     }
 
     // ---- Steam friends list: include friends playing STS2 without an open lobby ----
+    // 补丁目标：SteamPlatformUtilStrategy.GetFriendsWithOpenLobbies（原版只返回有开放大厅的好友）。
+    // Postfix 通过 ref __result 替换返回的好友 ID 列表：追加「正在玩 STS2 但无开放大厅」「离线/隐身」
+    // 「所有其他好友」三类条目，并在末尾插入两个哨兵行用于 UI 上的展开/收起开关。
 
     private static void FriendsListPostfix(ref Task<IEnumerable<ulong>> __result)
     {
         try
         {
+            // 只在 Steam 已初始化且原任务已完成时接管；否则保持原返回值不动，避免阻塞或破坏原异步流程。
             if (!SteamInitializer.Initialized || __result == null || !__result.IsCompletedSuccessfully)
             {
                 return;
             }
+            // 结果任务已完成，可安全同步取结果；拷贝成可变 List 以便追加条目。
             List<ulong> friends = __result.GetAwaiter().GetResult()?.ToList() ?? new List<ulong>();
+            // 每次刷新重建分类集合，防止已取消好友/状态变化后残留旧标记。
             lock (LogLock)
             {
                 ForceListedFriends.Clear();
                 OfflineListedFriends.Clear();
                 OtherListedFriends.Clear();
             }
+            // seen 用来去重，防止同一好友被原列表和追加逻辑重复加入。
             HashSet<ulong> seen = new HashSet<ulong>(friends);
+            // 枚举 Steam 全部直接好友（k_EFriendFlagImmediate 不包含分组节点）。
             int count = SteamFriends.GetFriendCount(EFriendFlags.k_EFriendFlagImmediate);
             List<CSteamID> allFriends = new List<CSteamID>(count);
             for (int i = 0; i < count; i++)
@@ -129,6 +153,7 @@ internal static class ForceJoinPatches
             }
 
             // 1) Friends playing STS2 without a joinable lobby (private / closed / mid-run).
+            // 通过 GetFriendGamePlayed 判断好友正在运行的游戏是否是 STS2；原列表没有则补进来。
             foreach (CSteamID friendId in allFriends)
             {
                 ulong id = friendId.m_SteamID;
@@ -152,6 +177,7 @@ internal static class ForceJoinPatches
             //    Steam hides game/lobby info for invisible friends, so the only way to pick them is to list
             //    offline friends too and let the click perform a forced direct P2P attempt.
             //    They are collapsed behind a toggle row by default so the list stays readable.
+            //    注意：真正离线的好友也会被列出，点击后会超时失败，这是有意为之的折中。
             List<ulong> offline = new List<ulong>();
             foreach (CSteamID friendId in allFriends)
             {
@@ -166,12 +192,14 @@ internal static class ForceJoinPatches
                     offline.Add(id);
                 }
             }
+            // 记录数量供哨兵行显示「展开离线好友（N）」。
             lock (LogLock)
             {
                 _offlineFriendCount = offline.Count;
             }
             if (offline.Count > 0)
             {
+                // 只有用户展开时才真正把离线好友加入列表；折叠时仅追加哨兵行。
                 if (_showOfflineFriends)
                 {
                     foreach (ulong id in offline)
@@ -187,12 +215,14 @@ internal static class ForceJoinPatches
                     }
                 }
                 // Sentinel entry rendered as a "expand/collapse offline friends" row at the bottom.
+                // 哨兵 ID 会被 NJoinFriendButton 识别并渲染成开关行，点击由 JoinGameTogglePrefix 拦截。
                 friends.Add(OfflineToggleSentinel);
             }
 
             // 3) Every remaining Steam friend: online/idle friends not currently playing STS2,
             //    or any other state the game's normal Join Friends list doesn't surface.
             //    Collapsed behind its own toggle row; clicking one still attempts a direct P2P connect.
+            // offlineSet 用于把已归入离线类的好友排除掉，避免两个分组重复显示。
             HashSet<ulong> offlineSet = new HashSet<ulong>(offline);
             List<ulong> others = new List<ulong>();
             foreach (CSteamID friendId in allFriends)
@@ -204,12 +234,14 @@ internal static class ForceJoinPatches
                 }
                 others.Add(id);
             }
+            // 记录「其他好友」数量，供第二个哨兵行展示。
             lock (LogLock)
             {
                 _allFriendCount = others.Count;
             }
             if (others.Count > 0)
             {
+                // 同样默认折叠，用户点开「展开所有好友」后才真正列出。
                 if (_showAllFriends)
                 {
                     foreach (ulong id in others)
@@ -226,6 +258,7 @@ internal static class ForceJoinPatches
                 }
                 friends.Add(AllToggleSentinel);
             }
+            // 用已完成的 Task 替换原返回值，调用方 await 后即可拿到扩充后的列表。
             __result = Task.FromResult<IEnumerable<ulong>>(friends);
         }
         catch (Exception e)
@@ -235,11 +268,14 @@ internal static class ForceJoinPatches
     }
 
     // ---- Join Friends button: mark force-attempt entries with a visible hint ----
+    // 补丁目标：NJoinFriendButton._Ready（好友按钮初始化）。
+    // Postfix 在按钮就绪后修改其显示：哨兵行改写成中文开关文字，强制加入的好友加 "!" 徽标和提示文案。
 
     private static void JoinFriendButtonReadyPostfix(NJoinFriendButton __instance)
     {
         try
         {
+            // 离线分组哨兵行：显示数量与展开/收起状态。
             if (__instance.PlayerId == OfflineToggleSentinel)
             {
                 int offlineCount;
@@ -247,6 +283,7 @@ internal static class ForceJoinPatches
                 {
                     offlineCount = _offlineFriendCount;
                 }
+                // 通过节点路径 %Text 取按钮文本控件（场景唯一节点名），取不到就跳过文本替换。
                 MegaRichTextLabel? toggleLabel = __instance.GetNodeOrNull<MegaRichTextLabel>("%Text");
                 if (toggleLabel != null)
                 {
@@ -258,6 +295,7 @@ internal static class ForceJoinPatches
                     : "显示为离线/隐身的好友默认折叠；展开后点击可强制尝试直连（真正离线的人会超时失败）";
                 return;
             }
+            // 所有好友分组哨兵行。
             if (__instance.PlayerId == AllToggleSentinel)
             {
                 int allCount;
@@ -276,6 +314,7 @@ internal static class ForceJoinPatches
                     : "列出所有不在上方列表里的 Steam 好友（在线但没在玩 StS2 等）；点击可强制尝试直连（没开游戏的人会超时失败）";
                 return;
             }
+            // 普通好友按钮：只有本补丁额外塞进列表的才需要改写 UI，原版来源的保持原样。
             bool forceListed;
             bool offlineListed;
             bool otherListed;
@@ -289,6 +328,7 @@ internal static class ForceJoinPatches
             {
                 return;
             }
+            // 离线/隐身好友的按钮文字压暗，视觉上区分出这是一次不确定的直连尝试。
             if (offlineListed)
             {
                 MegaRichTextLabel? label = __instance.GetNodeOrNull<MegaRichTextLabel>("%Text");
@@ -299,6 +339,7 @@ internal static class ForceJoinPatches
                 }
             }
             AddForceBadge(__instance);
+            // 按来源分类给出不同提示：其他好友 vs 正在玩但无大厅/离线。
             __instance.TooltipText = otherListed
                 ? "对方当前没在玩 StS2 或没有开放大厅（也可能是隐身/离线）；点击会跳过 Steam 大厅直接强制尝试连接对方的多人游戏"
                 : "没检测到开放大厅，或对方是离线/隐身状态；点击会跳过 Steam 大厅直接强制尝试连接对方的多人游戏";
@@ -309,14 +350,19 @@ internal static class ForceJoinPatches
         }
     }
 
+    // 补丁目标：NJoinFriendScreen.JoinGame（点击好友条目发起加入）。
+    // Prefix 拦截哨兵条目的点击：翻转对应分组的展开状态并刷新列表，返回 false 跳过原版加入逻辑；
+    // 普通好友返回 true 交还原版流程（后续由 ConnectToFriendPrefix 兜底直连）。
     private static bool JoinGameTogglePrefix(NJoinFriendScreen __instance, IClientConnectionInitializer connInitializer)
     {
         try
         {
+            // 用 HostId 比对哨兵值（哨兵被当作伪主机 ID 封装在 connInitializer 里）。
             if (connInitializer != null && connInitializer.GetHostId() == OfflineToggleSentinel)
             {
                 _showOfflineFriends = !_showOfflineFriends;
                 Log.Info($"[{BridgeSession.ModId}] force-join: offline friends section {(_showOfflineFriends ? "expanded" : "collapsed")}");
+                // 反射触发界面原有的刷新按钮逻辑重建列表；失败只记日志，不阻断状态切换。
                 try
                 {
                     MRefreshButtonClicked?.Invoke(__instance, null);
@@ -327,6 +373,7 @@ internal static class ForceJoinPatches
                 }
                 return false;
             }
+            // 「所有好友」哨兵行同理。
             if (connInitializer != null && connInitializer.GetHostId() == AllToggleSentinel)
             {
                 _showAllFriends = !_showAllFriends;
@@ -349,33 +396,40 @@ internal static class ForceJoinPatches
         return true;
     }
 
+    // 在强制加入好友按钮右上角动态挂一个 "!" 小徽标（用纯代码构造 Godot 控件）。
     private static void AddForceBadge(NJoinFriendButton button)
     {
         try
         {
+            // 幂等检查：按钮刷新复用时避免重复叠加徽标节点。
             if (button.GetNodeOrNull<Control>("ForceJoinHintBadge") != null)
             {
                 return;
             }
+            // 优先按按钮背景图尺寸定位，取不到再退回按钮自身尺寸。
             NinePatchRect? image = button.GetNodeOrNull<NinePatchRect>("Image");
             float boxW = image != null && image.Size.X > 0f ? image.Size.X : button.Size.X;
             float boxH = image != null && image.Size.Y > 0f ? image.Size.Y : button.Size.Y;
+            // 尺寸未知（布局尚未完成）时放弃添加，下次 _Ready 再试。
             if (boxW <= 0f || boxH <= 0f)
             {
                 LogOnce("badgebadbox:" + button.PlayerId, $"[{BridgeSession.ModId}] force-join badge: button box size unknown (image={image?.Size}, button={button.Size})");
                 return;
             }
 
+            // 徽标尺寸随按钮高度缩放，并设最小像素保证可读。
             float badgePx = Math.Max(18f, boxH * 0.38f);
             // Use plain Label: MegaLabel asserts a theme font override in _Ready() and throws when built in code.
             Label badge = new Label
             {
                 Name = "ForceJoinHintBadge",
                 Text = "!",
+                // Ignore 让点击穿透徽标落到按钮本体上，不遮拦点击事件。
                 MouseFilter = Control.MouseFilterEnum.Ignore,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Size = new Vector2(badgePx, badgePx),
+                // 贴在右上角并略微外溢，形成角标效果。
                 Position = new Vector2(boxW - badgePx * 0.85f, -badgePx * 0.20f)
             };
             badge.AddThemeColorOverride("font_color", new Color(1f, 0.80f, 0.32f));
@@ -392,11 +446,15 @@ internal static class ForceJoinPatches
     }
 
     // ---- Client: fall back to direct P2P when the friend has no joinable Steam lobby ----
+    // 补丁目标：SteamClient(GameSteamClient).ConnectToLobbyOwnedByFriend(ulong friendId, CancellationToken)。
+    // Prefix 检查好友当前游戏/大厅信息：有可加入大厅时返回 true 走原版大厅加入；
+    // 否则直接调用 ConnectDirectP2PAsync 发起裸 P2P 连接，把结果写入 __result 并返回 false 跳过原逻辑。
 
     private static bool ConnectToFriendPrefix(GameSteamClient __instance, ulong __0, CancellationToken __1, ref Task<NetErrorInfo?> __result)
     {
         try
         {
+            // 参数 __0 为好友 SteamID，__1 为取消令牌。
             ulong friendId = __0;
             bool playing = false;
             CSteamID lobbyId = CSteamID.Nil;
@@ -413,12 +471,14 @@ internal static class ForceJoinPatches
                 Log.Warn($"[{BridgeSession.ModId}] force-join: GetFriendGamePlayed({friendId}) failed: {e.Message}");
             }
 
+            // 只有「正在玩 STS2 且有非零大厅 ID」才算常规可加入路径；离线/隐身/私密大厅都可能拿不到信息。
             if (playing && lobbyId.m_SteamID != 0)
             {
                 // Normal joinable lobby path.
                 return true;
             }
 
+            // 其余情况一律走强制直连，并改写 __result 后返回 false 跳过原版 ConnectToLobbyOwnedByFriend。
             LogOnce("direct:" + friendId, $"[{BridgeSession.ModId}] force-join: friend {friendId} (playing STS2={playing}, joinable lobby={(lobbyId.m_SteamID != 0 ? lobbyId.m_SteamID.ToString() : "none")}); attempting direct P2P connection");
             __result = ConnectDirectP2PAsync(__instance, friendId, __1);
             return false;
@@ -430,8 +490,12 @@ internal static class ForceJoinPatches
         }
     }
 
+    // 绕过 Steam 大厅，直接用 SteamNetworkingSockets.ConnectP2P 连接对方 SteamID。
+    // 因为原版连接流程绑定在大厅加入上，这里反射手动搭建其内部状态机：
+    // 建 TCS 等待连接结果 → 注册 Steam 回调转发给 OnNetStatusChanged → 保存连接句柄并等待完成。
     private static async Task<NetErrorInfo?> ConnectDirectP2PAsync(GameSteamClient client, ulong hostSteamId, CancellationToken cancelToken)
     {
+        // 反射目标缺失说明游戏内部实现已变，无法安全模拟状态机，直接返回内部错误而不是抛异常。
         if (ConnectionResultType == null || FConnectingTcs == null || FConn == null || FNetStatusCallback == null ||
             FIsConnected == null || FHostNetId == null || FHandler == null || FLobbyId == null ||
             MOnNetStatusChanged == null || MCancelConnection == null || MCleanupConnection == null)
@@ -440,12 +504,16 @@ internal static class ForceJoinPatches
             return new NetErrorInfo(NetError.InternalError, selfInitiated: false);
         }
 
+        // 反射构造 TaskCompletionSource<ConnectionResult>，原版方法完成时就是靠它回传结果。
         Type tcsType = typeof(TaskCompletionSource<>).MakeGenericType(ConnectionResultType);
         object tcs = Activator.CreateInstance(tcsType)!;
         Task task = (Task)tcsType.GetProperty("Task")!.GetValue(tcs)!;
         FConnectingTcs.SetValue(client, tcs);
+        // 直连没有大厅，显式清空 _lobbyId，避免后续退出时对 null 解引用。
         FLobbyId.SetValue(client, null);
 
+        // 持有回调引用防止被 GC 回收（Steamworks Callback 必须保持存活否则不再触发）；
+        // 收到连接状态变化后转发给客户端自身的 OnNetStatusChanged，由它驱动 TCS 完成/失败。
         Callback<SteamNetConnectionStatusChangedCallback_t>? callback = null;
         callback = new Callback<SteamNetConnectionStatusChangedCallback_t>(data =>
         {
@@ -460,11 +528,14 @@ internal static class ForceJoinPatches
         });
         FNetStatusCallback.SetValue(client, callback);
 
+        // 以对方 SteamID64 构造网络身份并发起 P2P 连接（虚拟端口/配置传 0/null 使用默认）。
         SteamNetworkingIdentity identity = default;
         identity.SetSteamID64(hostSteamId);
         HSteamNetConnection conn = SteamNetworkingSockets.ConnectP2P(ref identity, 0, 0, null);
+        // 把连接句柄写回客户端字段，供后续收发消息和状态查询使用。
         FConn.SetValue(client, (HSteamNetConnection?)conn);
 
+        // 取消令牌支持：取消时调用客户端内部 CancelConnection 中止连接。
         CancellationTokenRegistration reg = default;
         if (cancelToken.CanBeCanceled)
         {
@@ -481,15 +552,18 @@ internal static class ForceJoinPatches
         }
         try
         {
+            // 注册回调前若已取消，直接拒绝发起后续流程。
             if (cancelToken.IsCancellationRequested)
             {
                 throw new OperationCanceledException(cancelToken);
             }
             await task.ConfigureAwait(false);
+            // 读取 ConnectionResult 里的断开原因；反射取 Result 属性与 disconnectionReason 字段。
             object? result = task.GetType().GetProperty("Result")!.GetValue(task);
             object? reasonObj = ConnectionResultType.GetField("disconnectionReason")!.GetValue(result);
             if (reasonObj is SteamDisconnectionReason reason && reason != SteamDisconnectionReason.None)
             {
+                // 连接被 Steam 以明确原因断开：通知客户端清理并转成 NetErrorInfo 返回给调用方。
                 string debug = $"force-join direct P2P to {hostSteamId} failed: {reason}";
                 Log.Warn($"[{BridgeSession.ModId}] {debug}");
                 try
@@ -503,6 +577,8 @@ internal static class ForceJoinPatches
                 return new NetErrorInfo(reason, debug, selfInitiated: false);
             }
 
+            // 连接成功：清掉等待中的 TCS、置已连接状态、记录主机 SteamID，
+            // 最后回调上层 handler 的 OnConnectedToHost，让游戏正式进入联机状态。
             FConnectingTcs.SetValue(client, null);
             FIsConnected.SetValue(client, true);
             FHostNetId.SetValue(client, new CSteamID(hostSteamId));
@@ -515,6 +591,7 @@ internal static class ForceJoinPatches
         }
         catch (OperationCanceledException)
         {
+            // 取消是调用方主动行为，原样抛出，不当作连接失败记错误。
             throw;
         }
         catch (Exception e)
@@ -531,17 +608,21 @@ internal static class ForceJoinPatches
         }
         finally
         {
+            // 无论成功失败都释放取消注册，防止令牌持有已结束的连接回调。
             reg.Dispose();
         }
     }
 
     // ---- Host: accept direct P2P connections from Steam friends ----
+    // 补丁目标：SteamHost.IsInLobby(SteamNetworkingIdentity)（主机用来校验连入者是否在自家大厅）。
+    // Prefix 对 Steam 好友直接放行：返回 false 并强制 __result = true，绕过大厅成员校验。
 
     private static bool HostIsInLobbyPrefix(SteamNetworkingIdentity __0, ref bool __result)
     {
         try
         {
             CSteamID steamId = __0.GetSteamID();
+            // Nil 身份不是合法好友，保持原逻辑；好友关系校验用 Steam 关系接口，避免伪造任意连接。
             if (steamId != CSteamID.Nil && SteamFriends.GetFriendRelationship(steamId) == EFriendRelationship.k_EFriendRelationshipFriend)
             {
                 __result = true;
@@ -555,6 +636,9 @@ internal static class ForceJoinPatches
     }
 
     // ---- Client: direct P2P connections have no Steam lobby; don't crash when leaving it ----
+    // 补丁目标：GameSteamClient.CleanupLobby 与 DisconnectFromHostInternal（两处共用此 Prefix）。
+    // Prefix 在直连场景下 _lobbyId 为 null 时填入 0 号大厅（CSteamID(0)），
+    // 让原方法里的 LeaveLobby 等调用拿到非 null 值而不是抛 NullReferenceException。
 
     private static void NullLobbyGuardPrefix(GameSteamClient __instance)
     {
@@ -570,6 +654,8 @@ internal static class ForceJoinPatches
         }
     }
 
+    // 补丁目标：SteamMatchmaking.LeaveLobby(CSteamID)。
+    // Prefix 对 0 号大厅直接跳过（返回 false），因为直连时没有真实大厅可退，调用 Steam API 会报错。
     private static bool LeaveLobbyZeroPrefix(CSteamID __0)
     {
         return __0.m_SteamID != 0;
