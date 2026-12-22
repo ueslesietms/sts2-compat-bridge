@@ -3,7 +3,7 @@
 让装了**不同 mod** 的玩家能在《杀戮尖塔 2》里一起联机的兼容桥（Harmony 补丁 mod）。
 
 > 实测版本：游戏 v0.115.0（Linux / Windows 各一台、两边 mod 列表不同的双人联机已跑通）。
-> **两边桥的协议版本必须一致**（`BridgeManifestMessage.CurrentProtocolVersion`，当前 v2）：协议号相同的话，不同构建 / 不同 commit 的 DLL 也能互相连接；协议号不同会在日志报 `protocol version mismatch` 并忽略对方名单。加协议字段之前的旧构建与当前协议不互通，请使用同一协议版本的 DLL。
+> **两边桥的协议版本必须一致**（`BridgeManifestMessage.CurrentProtocolVersion`，当前 v3）：协议号相同的话，不同构建 / 不同 commit 的 DLL 也能互相连接；协议号不同会在日志报 `protocol version mismatch` 并忽略对方名单。加协议字段之前的旧构建与当前协议不互通，请使用同一协议版本的 DLL。
 
 ## 安装
 
@@ -80,6 +80,9 @@ STS2_PATH="/path/to/Slay the Spire 2" dotnet build
 8. **强制尝试加入好友**（`ForceJoinPatches`）
    「多人游戏 → 加入好友」列表除了 Steam 报的开放大厅好友，还会列出三类额外好友：① 正在玩 StS2 但没有可加入大厅的好友（私人/已关闭/进行中的大厅）；② 显示为离线的好友（其中可能有人用隐身模式在线并开着房间——Steam 对隐身好友会隐藏游戏/大厅信息，也没法查对方的游戏库/库存，只能列出来点击强制尝试）；③ 其余所有 Steam 好友（在线但没在玩 StS2 等），折叠在「＋ 展开所有好友（N）」一行里。离线好友和其余好友都默认折叠（分别有「＋ 展开离线好友（N）」和「＋ 展开所有好友（N）」一行，点一下展开、再点收起）。这类好友（离线/隐身的名字显示为灰色）的按钮右上角会挂一个黄色的「!」小标并带悬停说明；点下去会跳过 Steam 大厅直接 P2P 连到对方 Steam ID；主机端接受 Steam 好友的直连（不在大厅里也放行），已进局的玩家断线后也能靠它直接重连。无大厅的直连断开时不会因 `LeaveLobby` 空引用报错。
 
+9. **角色选择按钮同步与占位角色**（`CharacterSyncPatches`）
+   manifest（协议 v3）会附带每个角色的本地化名字、简介和所属 mod（以及玩家名）。选人界面会为对方有、本机没装 mod 的角色补一个带「?」占位符号的按钮：点开显示该角色的真实名字和简介、需要安装的 mod（名字 + id）、以及大厅里已安装该 mod 的玩家列表（本地玩家标「（你）」）；本机有但对方没装而被锁住的角色也同样显示这些信息。占位按钮不可选择 / 不可出发，避免把本机不存在的角色带进大厅或存档。
+
 ## 不保证 / 已知限制
 
 - 只过滤**内容模型**。如果对方装了直接改**本体逻辑/数值**的 Harmony 补丁 mod（比如改卡牌伤害、改奖励生成），桥管不到，可能出现状态分叉。
@@ -107,6 +110,7 @@ BridgeCode/
   Patches/EnumWidthPatch.cs         枚举位宽强制 32 位
   Patches/NetworkSafetyPatches.cs   反序列化容错 + custom message 容错
   Patches/ForceJoinPatches.cs       强制尝试加入好友：好友列表补全 + 直连 P2P + 主机放行
+  Patches/CharacterSyncPatches.cs   对方独有角色占位按钮 + 名字/简介/mod/已安装玩家展示
 ```
 
 ## 排错
@@ -126,7 +130,7 @@ BridgeCode/
 - `[Sts2CompatBridge] force-join patches applied` — 强制加入好友补丁已应用
 - `[Sts2CompatBridge] force-join: showing friend <id> in the Join Friends list` — 列表补上了没有开放大厅的好友
 - `[Sts2CompatBridge] force-join: direct P2P connected to host <id>` — 跳过大厅直连成功
-- `protocol version mismatch from peer ...` — 两边桥的协议版本不一致，换成同协议版本的 DLL（当前 v2）
+- `protocol version mismatch from peer ...` — 两边桥的协议版本不一致，换成同协议版本的 DLL（当前 v3）
 
 如果游戏提示「初始化失败 / mod 初始化异常」，日志里搜 `Exception thrown when calling mod initializer of type Sts2CompatBridge.MainFile`，前面一般是具体的 Harmony patch 异常信息。
 

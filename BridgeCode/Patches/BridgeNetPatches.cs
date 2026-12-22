@@ -75,8 +75,8 @@ internal static class BridgeNetHelpers
         {
             Known[owner] = msg;
         }
-        BridgeSession.OnPeerManifest(owner, msg.characterIds, msg.modIds, msg.extSaveEntries);
-        Log.Info($"[{BridgeSession.ModId}] manifest from peer {owner} (envelope {senderId}): {msg.characterIds?.Count ?? 0} characters, {msg.modIds?.Count ?? 0} mods, {msg.extSaveEntries?.Count ?? 0} ext-save entries");
+        BridgeSession.OnPeerManifest(owner, msg.playerName, msg.characterIds, msg.characterTitles, msg.characterDescriptions, msg.characterModIds, msg.characterModNames, msg.modIds, msg.extSaveEntries);
+        Log.Info($"[{BridgeSession.ModId}] manifest from peer {owner} ({msg.playerName ?? "?"}) (envelope {senderId}): {msg.characterIds?.Count ?? 0} characters, {msg.modIds?.Count ?? 0} mods, {msg.extSaveEntries?.Count ?? 0} ext-save entries");
         // On the host, relay a client's manifest to all other ready clients (3+ player lobbies).
         // The payload keeps the original ownerId so recipients attribute it correctly.
         try

@@ -14,6 +14,7 @@ using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Saves;
+using Sts2CompatBridge.Patches;
 
 namespace Sts2CompatBridge;
 
@@ -21,6 +22,8 @@ public static class CharacterFilterPatches
 {
     public const string KeyUnavailable = "STS2BRIDGE.CHARACTER_UNAVAILABLE";
     public const string KeyUnavailableNoMod = "STS2BRIDGE.CHARACTER_UNAVAILABLE_NOMOD";
+    public const string KeyBlockedInfo = "STS2BRIDGE.CHARACTER_BLOCKED_INFO";
+    public const string KeyBlockedNoMod = "STS2BRIDGE.CHARACTER_BLOCKED_NOMOD";
 
     private static readonly object _locLock = new();
     private static bool _localeCallbackRegistered;
@@ -152,16 +155,20 @@ public static class CharacterFilterPatches
         {
             return false;
         }
-        if (table.IsLocalKey(KeyUnavailable) && table.IsLocalKey(KeyUnavailableNoMod))
+        if (table.IsLocalKey(KeyUnavailable) && table.IsLocalKey(KeyUnavailableNoMod) &&
+            table.IsLocalKey(KeyBlockedInfo) && table.IsLocalKey(KeyBlockedNoMod))
         {
             return true;
         }
         table.MergeWith(new Dictionary<string, string>
         {
             [KeyUnavailable] = "该角色需要对方也安装对应 mod [{mod}] / Requires the other player(s) to install mod '{mod}'",
-            [KeyUnavailableNoMod] = "该角色在对方未安装 / Unavailable on another player's install"
+            [KeyUnavailableNoMod] = "该角色在对方未安装 / Unavailable on another player's install",
+            [KeyBlockedInfo] = "{desc}\n\n[color=#ffcc66]需要安装 mod：{mod}[/color]\n[color=#ffcc66]已安装该 mod 的玩家：{players}[/color]",
+            [KeyBlockedNoMod] = "{desc}\n\n[color=#ffcc66]其他玩家未安装该角色对应的 mod[/color]"
         });
-        return table.IsLocalKey(KeyUnavailable) && table.IsLocalKey(KeyUnavailableNoMod);
+        return table.IsLocalKey(KeyUnavailable) && table.IsLocalKey(KeyUnavailableNoMod) &&
+            table.IsLocalKey(KeyBlockedInfo) && table.IsLocalKey(KeyBlockedNoMod);
     }
 
     private static void OnAvailabilityChanged()
@@ -195,9 +202,11 @@ public static class CharacterFilterPatches
                 }
                 else if (node is NCharacterSelectScreen screen)
                 {
+                    CharacterSyncPatches.SyncScreen(screen);
                     RefreshScreen(screen);
                 }
             }
+            CharacterSyncPatches.SyncAll();
         }
         catch (Exception e)
         {
@@ -324,6 +333,10 @@ public static class CharacterFilterPatches
             {
                 lockRect.Visible = true;
             }
+            if (character is RemotePlaceholderCharacter)
+            {
+                CharacterSyncPatches.ApplyPlaceholderVisuals(button);
+            }
             RefreshState(button);
         }
         catch (Exception e)
@@ -368,6 +381,57 @@ public static class CharacterFilterPatches
             // RefreshPlayerIcons touches _delegate.Lobby which is null while the screen is still
             // being constructed (InitCharacterButtons runs before the lobby exists). The visual
             // lock fields are already applied before this call, so silently ignore it.
+        }
+    }
+
+    public static string FormatModDisplay(CharacterUiInfo info)
+    {
+        string id = info.ModId ?? "";
+        string name = info.ModName ?? "";
+        if (string.IsNullOrEmpty(id))
+        {
+            return "";
+        }
+        if (string.IsNullOrEmpty(name) || name == id)
+        {
+            return id;
+        }
+        return $"{name}（{id}）";
+    }
+
+    public static string PlayersText(string? modId)
+    {
+        List<string> players = BridgeSession.PlayersWithMod(modId);
+        return players.Count > 0 ? string.Join("、", players) : "（无）";
+    }
+
+    public static LocString BuildBlockedLocString(CharacterUiInfo info)
+    {
+        EnsureLoc();
+        string desc = info.Description ?? "";
+        if (string.IsNullOrEmpty(info.ModId))
+        {
+            LocString locNoMod = new LocString("main_menu_ui", KeyBlockedNoMod);
+            locNoMod.Add("desc", desc);
+            return locNoMod;
+        }
+        LocString loc = new LocString("main_menu_ui", KeyBlockedInfo);
+        loc.Add("desc", desc);
+        loc.Add("mod", FormatModDisplay(info));
+        loc.Add("players", PlayersText(info.ModId));
+        return loc;
+    }
+
+    public static string BuildBlockedDescription(CharacterUiInfo info)
+    {
+        try
+        {
+            return BuildBlockedLocString(info).GetFormattedText();
+        }
+        catch (Exception e)
+        {
+            Log.Warn($"[Sts2CompatBridge] BuildBlockedDescription failed: {e.Message}");
+            return (info.Description ?? "") + "\n\n需要安装 mod：" + FormatModDisplay(info) + "\n已安装该 mod 的玩家：" + PlayersText(info.ModId);
         }
     }
 
@@ -417,13 +481,20 @@ internal static class CharacterModelGetUnlockTextPatch
                 return true;
             }
             CharacterFilterPatches.EnsureInitialized();
-            if (BridgeSession.IsCharacterAllowed(__instance.Id))
+            bool placeholder = __instance is RemotePlaceholderCharacter;
+            if (!placeholder && BridgeSession.IsCharacterAllowed(__instance.Id))
             {
                 return true;
             }
             if (!CharacterFilterPatches.EnsureLoc())
             {
                 __result = new LocString("main_menu_ui", "CHARACTER_SELECT.locked.title");
+                return false;
+            }
+            CharacterUiInfo? info = BridgeSession.GetCharacterInfo(BridgeSession.ModelKey(__instance.Id));
+            if (info != null)
+            {
+                __result = CharacterFilterPatches.BuildBlockedLocString(info);
                 return false;
             }
             string? modId = BridgeSession.GetOwningModId(__instance.Id);
