@@ -37,7 +37,7 @@ dotnet build -p:Sts2Path="/path/to/Slay the Spire 2"
 STS2_PATH="/path/to/Slay the Spire 2" dotnet build
 ```
 
-默认会按各平台常见 Steam 路径查找游戏；找不到 `sts2.dll` 时会直接报错并提示传 `-p:Sts2Path`。路径没有写死在工程里。
+默认会按各平台常见 Steam 路径查找游戏；找不到 `sts2.dll` 时会直接报错并提示传 `-p:Sts2Path`。路径没有写死在工程里。游戏不在默认位置时，也可以在项目根目录建一个 `local.props`（已 gitignore）写 `<Sts2Path>...</Sts2Path>`，IDE 和命令行都会读取。
 
 编译完成后默认会自动把 `Sts2CompatBridge.dll` + `Sts2CompatBridge.json` 拷到 `<Sts2Path>/mods/Sts2CompatBridge/`（不想要自动拷就加 `-p:AutoInstallMod=false`）。编译产物在：
 

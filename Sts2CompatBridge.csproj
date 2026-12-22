@@ -1,4 +1,8 @@
 <Project Sdk="Godot.NET.Sdk/4.5.1">
+    <!-- 本机私有配置（已 gitignore）：可在 local.props 里覆盖 Sts2Path / Sts2DataDir，IDE 与命令行都能读到 -->
+    <!-- Machine-local settings (gitignored): put Sts2Path / Sts2DataDir overrides in local.props so both IDE and CLI see them -->
+    <Import Project="local.props" Condition="Exists('local.props')" />
+
     <PropertyGroup>
         <TargetFramework>net9.0</TargetFramework>
         <ImplicitUsings>true</ImplicitUsings>

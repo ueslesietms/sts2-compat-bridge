@@ -37,7 +37,7 @@ dotnet build -p:Sts2Path="/path/to/Slay the Spire 2"
 STS2_PATH="/path/to/Slay the Spire 2" dotnet build
 ```
 
-By default the build looks for the game under each platform's usual Steam path; if `sts2.dll` is not found it fails with an error telling you to pass `-p:Sts2Path`. No path is hardcoded in the project.
+By default the build looks for the game under each platform's usual Steam path; if `sts2.dll` is not found it fails with an error telling you to pass `-p:Sts2Path`. No path is hardcoded in the project. If the game is in a non-default location, you can also create a `local.props` in the project root (gitignored) with `<Sts2Path>...</Sts2Path>`; both IDEs and the CLI pick it up.
 
 After building, `Sts2CompatBridge.dll` + `Sts2CompatBridge.json` are copied to `<Sts2Path>/mods/Sts2CompatBridge/` by default (pass `-p:AutoInstallMod=false` to disable the auto install). Build output:
 
