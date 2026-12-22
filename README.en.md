@@ -71,6 +71,7 @@ During the handshake the game checks versions, the mod list (`id-version`) and t
 
 5. **BaseLib extended-save reconciliation** (`ExtendedSaveReconciler`)
    `ExtendedSaveHandlers<,>.RegisteredSaves` is a stream of "bool + payload" written in entry order. The bridge exchanges registered entry ids in the manifest, trims each side to the global intersection, and restores them after a disconnect.
+   Before sending load-join / rejoin responses (`ClientLoadJoinResponseMessage` / `ClientRejoinResponseMessage`) and lobby join responses, the bridge unicasts the local manifest to the peer first (`LoadRunLobbyManifestFirstPatch` etc. prefixes), so the peer has already pruned its extended-save list to the intersection before deserializing the packet carrying the `SerializableRun`. Otherwise the two sides' list lengths differ and the stream misaligns (`Unknown ModelId` + `OutOfMemoryException` dropped packet → load-join timeout).
 
 6. **Other safety nets**
    - `ChecksumPatches`: skip `ChecksumTracker` comparison when bridged peers are connected (serialized bytes can differ because of one-sided properties, which would falsely report divergence and kick the client); singleplayer is untouched.
@@ -88,7 +89,7 @@ During the handshake the game checks versions, the mod list (`id-version`) and t
 ## Not guaranteed / Known limitations
 
 - Only **content models** are filtered. If the other side installs Harmony patch mods that directly change **vanilla logic/numbers** (e.g. card damage, reward generation), the bridge can't do anything about it and state divergence may occur.
-- Old saves / rejoin-save loading that contain "mod-exclusive content" is not supported (starting a new run is fine).
+- Loading old saves / rejoining a run requires the save to contain no mod-exclusive content the other side lacks; if it does (cards/relics from a mod the other side doesn't have), unknown entries fall back to `NONE` and correct operation is not guaranteed.
 - Character select, combat, etc. are patched on top of the vanilla UI; game updates may require adaptation.
 - Only v0.115.0 has been tested so far.
 

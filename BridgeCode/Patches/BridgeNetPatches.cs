@@ -20,6 +20,7 @@ using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Connection;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 
 namespace Sts2CompatBridge.Patches;
 
@@ -138,6 +139,45 @@ internal static class BridgeNetHelpers
             Known.Remove(peerId);
         }
         BridgeSession.OnPeerDisconnected(peerId);
+    }
+
+    // 在主机发出带 SerializableRun（含 BaseLib 扩展存档数据）的载荷前，先把本端 manifest（和其他已知对端 manifest）
+    // 单播给该 peer。原因：BaseLib 的扩展存档条目会按 RegisteredSaves 列表顺序写进 SerializableRun，
+    // 主机收到客户端 manifest 后已经裁到交集，而客户端若还没收到主机 manifest 就按自己未裁的完整列表去读，
+    // 流会错位（表现为 Unknown ModelId + OutOfMemoryException 丢包 → 超时）。
+    // Before the host sends a payload carrying a SerializableRun (which embeds BaseLib extended-save data) to a peer,
+    // unicast the local manifest (and known peer manifests) to that peer first. Reason: BaseLib writes extended-save entries
+    // into SerializableRun in RegisteredSaves order; the host has already pruned to the intersection after receiving the
+    // client's manifest, but a client that hasn't received the host's manifest yet would read with its full unpruned list,
+    // misaligning the stream (seen as Unknown ModelId + OutOfMemoryException dropped packet -> timeout).
+    internal static void SendManifestsToPeer(ulong peerId)
+    {
+        var host = HostService;
+        if (host == null)
+        {
+            return;
+        }
+        try
+        {
+            EnsureHandlerRegistered(host);
+            host.SendMessage(BuildLocalManifest(host), peerId);
+            List<KeyValuePair<ulong, BridgeManifestMessage>> snapshot;
+            lock (KnownLock)
+            {
+                snapshot = new List<KeyValuePair<ulong, BridgeManifestMessage>>(Known);
+            }
+            foreach (var kv in snapshot)
+            {
+                if (kv.Key != peerId)
+                {
+                    host.SendMessage(kv.Value, peerId);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Error($"[{BridgeSession.ModId}] SendManifestsToPeer failed for peer {peerId}: {e}");
+        }
     }
 
     // 整体断线/重连：清空所有对端状态并重置会话层。
@@ -323,5 +363,47 @@ public static class NetClientDisconnectedFromHostPatch
     public static void Postfix()
     {
         BridgeNetHelpers.ClearAllPeers();
+    }
+}
+
+// 读档大厅（LoadRunLobby）处理 ClientLoadJoinRequestMessage 前：先给请求方发主机 manifest。
+// 原版是在发送 ClientLoadJoinResponseMessage（含 SerializableRun）之后才在 SetPeerReadyForBroadcasting 里发，
+// 导致客户端在未裁 BaseLib 扩展存档列表的情况下反序列化，流错位（见 BridgeNetHelpers.SendManifestsToPeer 注释）。
+// Before LoadRunLobby handles ClientLoadJoinRequestMessage: send the host manifest to the requester first.
+// Vanilla sends it only afterwards in SetPeerReadyForBroadcasting, so the client deserializes the SerializableRun
+// before its BaseLib extended-save list has been pruned, misaligning the stream (see SendManifestsToPeer comment).
+[HarmonyPatch(typeof(LoadRunLobby), "HandleClientLoadJoinRequestMessage")]
+public static class LoadRunLobbyManifestFirstPatch
+{
+    [HarmonyPrefix]
+    public static void Prefix(ulong senderId)
+    {
+        BridgeNetHelpers.SendManifestsToPeer(senderId);
+    }
+}
+
+// 进行中局的重连（RunLobby）处理 ClientRejoinRequestMessage 前：同样先发 manifest 再发 ClientRejoinResponseMessage。
+// Before RunLobby handles ClientRejoinRequestMessage (mid-run rejoin): also send the manifest before the rejoin response.
+[HarmonyPatch(typeof(RunLobby), "HandleClientRejoinRequestMessage")]
+public static class RunLobbyManifestFirstPatch
+{
+    [HarmonyPrefix]
+    public static void Prefix(ulong senderId)
+    {
+        BridgeNetHelpers.SendManifestsToPeer(senderId);
+    }
+}
+
+// 新开局大厅（StartRunLobby）处理 ClientLobbyJoinRequestMessage 前：先发 manifest 再发 ClientLobbyJoinResponseMessage
+// （该响应带 modifiers 的 SavedProperties，也可能受扩展存档裁剪影响）。
+// Before StartRunLobby handles ClientLobbyJoinRequestMessage: send the manifest before ClientLobbyJoinResponseMessage
+// (that response carries modifier SavedProperties, which can also be affected by extended-save pruning).
+[HarmonyPatch(typeof(StartRunLobby), "HandleClientLobbyJoinRequestMessage")]
+public static class StartRunLobbyManifestFirstPatch
+{
+    [HarmonyPrefix]
+    public static void Prefix(ulong senderId)
+    {
+        BridgeNetHelpers.SendManifestsToPeer(senderId);
     }
 }

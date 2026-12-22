@@ -71,6 +71,7 @@ STS2_PATH="/path/to/Slay the Spire 2" dotnet build
 
 5. **BaseLib 扩展存档协调**（`ExtendedSaveReconciler`）
    `ExtendedSaveHandlers<,>.RegisteredSaves` 是按条目顺序写「bool + 载荷」的流，桥在 manifest 里交换两边已注册的条目 id，各自裁到全体交集，断线后还原。
+   发送读档/重连响应（`ClientLoadJoinResponseMessage` / `ClientRejoinResponseMessage`）和大厅加入响应前，桥会先把本端 manifest 单播给对端（`LoadRunLobbyManifestFirstPatch` 等 prefix），保证对端先按交集裁好扩展存档列表，再反序列化带 `SerializableRun` 的包；否则两边列表长度不一致会导致流错位（`Unknown ModelId` + `OutOfMemoryException` 丢包 → 读档联机超时）。
 
 6. **其它容错**
    - `ChecksumPatches`：有联机 peer 时跳过 `ChecksumTracker` 比对（单边独有属性导致序列化字节不同会误报分叉踢人），单人不受影响。
@@ -88,7 +89,7 @@ STS2_PATH="/path/to/Slay the Spire 2" dotnet build
 ## 不保证 / 已知限制
 
 - 只过滤**内容模型**。如果对方装了直接改**本体逻辑/数值**的 Harmony 补丁 mod（比如改卡牌伤害、改奖励生成），桥管不到，可能出现状态分叉。
-- 不支持带着「独有 mod 内容」的旧存档/重连读档（新开一局没问题）。
+- 旧存档/重连读档支持读档并要求存档里不含对方未装 mod 的独有内容；若有（卡组/遗物里有对方没有的 mod 内容），未知条目会回退 `NONE`，不保证能正常跑。
 - 选角界面、战斗界面等都基于原版 UI 打补丁；游戏更新到新版本后可能需要适配。
 - 目前仅实测过 v0.115.0。
 

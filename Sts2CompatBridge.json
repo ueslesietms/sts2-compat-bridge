@@ -3,7 +3,7 @@
   "name": "STS2 Compat Bridge",
   "author": "Hoze & Ropa",
   "description": "Cross-mod-configuration multiplayer compatibility bridge. Both sides must install it.",
-  "version": "0.1.3rc2",
+  "version": "0.1.3rc3",
   "min_game_version": "0.115.0",
   "has_pck": false,
   "has_dll": true,
